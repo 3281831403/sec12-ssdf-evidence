@@ -58,14 +58,19 @@ def _practice(value):
 
 def _uri(value):
     text = _text(value, MAX_URI)
-    if text.startswith(("/", "\\")) or "\\" in text or ".." in text:
+    if "\\" in text:
+        raise ValueError(ERROR)
+    segments = text.split("/")
+    if segments[0] == "" or any(segment == ".." for segment in segments):
         raise ValueError(ERROR)
     return text
 
 
 def canonical_bundle(bundle):
     """Serialize an evidence bundle into the bytes the attestation covers."""
-    return json.dumps(bundle, ensure_ascii=True).encode("ascii")
+    return json.dumps(
+        bundle, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
 
 
 def digest_of(bundle):
@@ -105,7 +110,7 @@ def parse_bundle(bundle):
         raise ValueError(ERROR)
     practices = []
     for item in raw:
-        value = _text(item, 12)
+        value = _practice(item)
         if value in practices:
             raise ValueError(ERROR)
         practices.append(value)
@@ -133,7 +138,7 @@ def check_evidence(state):
     if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_EVIDENCE:
         raise ValueError(ERROR)
     records = []
-    ident_list = []
+    ident_seen = set()
     for entry in raw:
         if not isinstance(entry, dict):
             raise ValueError(ERROR)
@@ -142,19 +147,25 @@ def check_evidence(state):
         ident = _text(entry["id"], 16)
         if not ident.startswith("EV-") or not ident[3:].isdigit() or len(ident) != 7:
             raise ValueError(ERROR)
-        ident_list.append(ident)
+        if ident in ident_seen:
+            raise ValueError(ERROR)
+        ident_seen.add(ident)
         practice = _practice(entry["practice"])
         if practice not in state["practices"]:
             raise ValueError(ERROR)
         kind = _text(entry["kind"], 16)
+        if kind not in KINDS:
+            raise ValueError(ERROR)
         issued = _count(entry["issued"], 0, 10**10)
         expires = _count(entry["expires"], 0, 10**10)
+        if issued > expires:
+            raise ValueError(ERROR)
         records.append(
             {
                 "id": ident,
                 "practice": practice,
                 "kind": kind,
-                "digest": _hexid(entry["digest"].lower(), 64),
+                "digest": _hexid(entry["digest"], 64),
                 "issued": issued,
                 "expires": expires,
                 "uri": _uri(entry["uri"]),
@@ -179,6 +190,8 @@ def check_attestation(state):
     signer = _text(block["signer"], MAX_TEXT)
     claimed = _hexid(block["evidence_digest"], 64)
     computed = hashlib.sha256(canonical_bundle(state["evidence"])).hexdigest()
+    if claimed != computed:
+        raise ValueError(ERROR)
     out = dict(state)
     out["attestation"] = {"signer": signer, "evidence_digest": claimed}
     out["state"] = "attested"
@@ -202,6 +215,10 @@ def check_coverage(state, required):
     for practice in wanted:
         if practice not in state["practices"]:
             raise ValueError(ERROR)
+    covered_practices = {record["practice"] for record in state["evidence"]}
+    for practice in wanted:
+        if practice not in covered_practices:
+            raise ValueError(ERROR)
     out = dict(state)
     out["required"] = sorted(wanted)
     out["state"] = "covered"
@@ -217,19 +234,19 @@ def judge_policy(state, policy=DEFAULT_POLICY, now=0):
     if state.get("state") != "covered":
         return state
     for record in state["evidence"]:
-        if record["practice"] in state["required"] and now >= record["expires"]:
+        if record["practice"] in state["required"] and now > record["expires"]:
             raise ValueError(ERROR)
     weak = []
     for practice in state["required"]:
-        producers = sorted(
-            {
-                record["producer"]
-                for record in state["evidence"]
-                if record["practice"] == practice
-            }
-        )
+        producers = {
+            record["producer"]
+            for record in state["evidence"]
+            if record["practice"] == practice
+        }
         if len(producers) < 2:
             weak.append(practice)
+    if policy == "strict" and weak:
+        raise ValueError(ERROR)
     out = dict(state)
     out["weak"] = sorted(weak)
     out["policy"] = policy
